@@ -4,7 +4,10 @@
 
 import type { AlertKind } from './connection-watch.js'
 
-function escapeHtml(s: string): string {
+export const UNAUTHORIZED_HINT =
+  'A Evolution recusou a chave (401): a instância provavelmente foi recriada e a chave salva no Satori ficou velha. Atualize a API key em Admin → Empresa → Evolution (isso também registra o webhook de novo).'
+
+export function escapeHtml(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
