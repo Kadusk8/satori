@@ -11,7 +11,7 @@ import { processMessage } from './process-message.js'
 import { triggerEvent, tenantChannel, conversationChannel } from '../shared/realtime.js'
 import { isContactBlockedByTags } from '../shared/contact-block.js'
 import { createConnectionWatcher } from '../shared/connection-watch.js'
-import { buildConnectionAlert, sendAlertEmail } from '../shared/alert-email.js'
+import { buildConnectionAlert, sendAlertEmail, UNAUTHORIZED_HINT } from '../shared/alert-email.js'
 import { getEvolutionClient } from '../shared/evolution-client.js'
 import { HUMAN_STATUSES, messagePushRecipients } from '../shared/push-recipients.js'
 
@@ -28,6 +28,14 @@ export const connectionWatcher = createConnectionWatcher({
   },
   notify: async (tenantId, kind, detail) => {
     const res = await pool.query<{ name: string }>(`select name from tenants where id = $1`, [tenantId])
+    // Sem detalhe, tenta dizer a causa: chave recusada não se resolve reconectando.
+    if (kind === 'not_recovered' && !detail) {
+      const state = await getEvolutionClient(tenantId, process.env.ENCRYPTION_KEY)
+        .then((c) => c.checkConnection())
+        .then((s) => s.state)
+        .catch(() => null)
+      if (state === 'unauthorized') detail = UNAUTHORIZED_HINT
+    }
     const { subject, html } = buildConnectionAlert(kind, res.rows[0]?.name ?? 'empresa', tenantId, detail)
     await sendAlertEmail(subject, html)
   },
