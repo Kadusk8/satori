@@ -66,6 +66,23 @@ async function queryProducts(whereSql: string, params: unknown[], orderLimitSql:
   return res.rows
 }
 
+const FEMALE_WORDS = /\b(menina|meninas|feminino|feminina|femininos|femininas|garota|garotas)\b/
+const MALE_WORDS = /\b(menino|meninos|masculino|masculina|masculinos|masculinas|garoto|garotos)\b/
+
+/** Público pedido na busca ("conjunto menina" → 'female'). Nulo se não cita, ou se cita os dois. */
+export function detectAudience(query: string): 'male' | 'female' | null {
+  const q = query.toLowerCase()
+  const female = FEMALE_WORDS.test(q)
+  const male = MALE_WORDS.test(q)
+  if (female === male) return null
+  return female ? 'female' : 'male'
+}
+
+/** Filtro de público: produtos sem público definido (ou unissex) passam — só exclui o oposto. */
+function audienceSql(paramIdx: number): string {
+  return ` and (p.audience is null or p.audience in ('unisex', $${paramIdx}))`
+}
+
 export async function toolSearchProducts(
   tenantId: string,
   input: Record<string, unknown>,
@@ -135,6 +152,11 @@ export async function toolSearchProducts(
   // em vez de "2014" isolado, mesmo com peugeot/208/active batendo — o lead caía pro
   // fallback de "lista tudo" (4ª tentativa) e a IA oferecia carro de qualquer marca como
   // se fosse opção relevante. Ordena por relevância (ts_rank) pra melhor match vir primeiro.
+  // Cliente que cita o gênero ("conjunto menina") só deve receber produtos desse público. Como as
+  // palavras são somadas com OR, sem o filtro um conjunto masculino curto ranqueava na frente.
+  // O filtro vale primeiro; se não sobrar nada daquele público, cai na busca sem ele.
+  const audience = detectAudience(query)
+
   if (data.length === 0 && query) {
     const orQuery = query
       .replace(/[&|!():'<>*]/g, ' ')
@@ -143,16 +165,20 @@ export async function toolSearchProducts(
       .filter((w) => w.length >= 2)
       .join(' | ')
     if (orQuery) {
-      const params: unknown[] = priceMax ? [tenantId, priceMax, orQuery] : [tenantId, orQuery]
+      const baseParams: unknown[] = priceMax ? [tenantId, priceMax, orQuery] : [tenantId, orQuery]
       const qIdx = priceMax ? 3 : 2
-      try {
-        data = await queryProducts(
-          `${priceSql} and search_vector @@ to_tsquery('portuguese', $${qIdx})`,
-          params,
-          `order by ts_rank(search_vector, to_tsquery('portuguese', $${qIdx})) desc limit ${maxResults}`
-        )
-      } catch {
-        // to_tsquery pode rejeitar entrada malformada em casos raros — cai pra próxima tentativa.
+      for (const withAudience of audience ? [true, false] : [false]) {
+        const params = withAudience ? [...baseParams, audience] : baseParams
+        try {
+          data = await queryProducts(
+            `${priceSql} and search_vector @@ to_tsquery('portuguese', $${qIdx})${withAudience ? audienceSql(params.length) : ''}`,
+            params,
+            `order by ts_rank(search_vector, to_tsquery('portuguese', $${qIdx})) desc limit ${maxResults}`
+          )
+        } catch {
+          // to_tsquery pode rejeitar entrada malformada em casos raros — cai pra próxima tentativa.
+        }
+        if (data.length > 0) break
       }
     }
   }
@@ -177,7 +203,10 @@ export async function toolSearchProducts(
             or exists (select 1 from product_variants pv where pv.product_id = p.id and (pv.size ilike $${idx} or pv.color ilike $${idx} or pv.sku ilike $${idx}))`
         })
         .join(' or ')
-      data = await queryProducts(`${priceSql} and (${clauses})`, params, `limit ${maxResults}`)
+      if (audience) {
+        data = await queryProducts(`${priceSql} and (${clauses})${audienceSql(params.length + 1)}`, [...params, audience], `limit ${maxResults}`)
+      }
+      if (data.length === 0) data = await queryProducts(`${priceSql} and (${clauses})`, params, `limit ${maxResults}`)
     }
   }
 
