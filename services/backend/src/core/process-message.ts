@@ -27,6 +27,7 @@ import {
   type ToolContext,
 } from './tools.js'
 import { isContactBlockedByTags } from '../shared/contact-block.js'
+import { isBlockedByTestMode } from '../shared/test-mode.js'
 import { triggerEvent, conversationChannel } from '../shared/realtime.js'
 import { getSandbox, humanDelay, isSandbox } from '../shared/sandbox.js'
 import { countVendorsAvailability, listActiveVendors } from './lead-routing.js'
@@ -579,6 +580,11 @@ async function runProcessMessage(conversationId: string): Promise<{ success: boo
   // a IA nunca responde, nem move o card de kanban.
   if (isContactBlockedByTags(conv.blocked_labels, conv.contact_tags, conv.whatsapp_label_names)) {
     return { success: true, skipped: 'Contato bloqueado por etiqueta configurada' }
+  }
+
+  // Modo de teste (AI_TEST_ONLY): só os números liberados recebem resposta da IA.
+  if (isBlockedByTestMode(conv.tenant_id, conv.whatsapp_number)) {
+    return { success: true, skipped: 'Modo de teste: número fora da lista liberada' }
   }
 
   const agentsRes = await pool.query<AgentRow>(
