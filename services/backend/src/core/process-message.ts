@@ -236,6 +236,7 @@ interface AgentRow {
   voice_id: string | null
   audio_response_enabled: boolean | null
   llm_provider: LLMProvider
+  sdr_instructions: Record<string, unknown> | null
 }
 
 interface MessageRow {
@@ -591,7 +592,7 @@ async function runProcessMessage(conversationId: string): Promise<{ success: boo
     `select id, model, system_prompt, max_tokens, temperature, is_default, is_active,
             out_of_hours_message, greeting_message, can_search_products, can_book_appointments, can_send_images,
             can_escalate, follow_up_enabled, follow_up_delay_hours, follow_up_max_attempts,
-            voice_id, audio_response_enabled, llm_provider
+            voice_id, audio_response_enabled, llm_provider, sdr_instructions
      from ai_agents where tenant_id = $1`,
     [conv.tenant_id]
   )
@@ -1380,8 +1381,12 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
   // demonstra intenção de compra, mas modelos menores (ex: gpt-4o-mini) ignoram e seguem
   // vendendo sozinhos. Se estamos em SDR (há vendedor disponível) e a mensagem do cliente pede
   // pra comprar/fechar/pagar/falar com vendedor, passa pro vendedor de verdade.
+  // Agente configurado só pra qualificar (sdr_instructions.qualify_only): o roteiro do próprio
+  // agente decide quando passar pro vendedor, então a regra automática de intenção de compra
+  // (que escalaria antes de qualificar) fica desligada.
   if (
     isSdrMode &&
+    agent.sdr_instructions?.qualify_only !== true &&
     agent.can_escalate &&
     !conv.autonomous_mode &&
     !wasEscalated &&
