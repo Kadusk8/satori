@@ -1307,6 +1307,12 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
         const toolResult = await executeTool(ctx, tu.name, tu.input)
         result = toolResult.result
         escalated = toolResult.escalated
+        // Agente só de qualificação: cliente fora do grupo recebe o convite junto da mensagem de
+        // encaminhamento (a IA marca o motivo com "SEM_GRUPO"; a mensagem vem da config do agente).
+        const convite = agent.sdr_instructions?.not_in_group_message
+        if (tu.name === 'escalate_to_human' && escalated && typeof convite === 'string' && /sem_grupo/i.test(String(tu.input.reason ?? ''))) {
+          result = `${convite}\n\n${result}`
+        }
       }
 
       allToolCalls.push({ name: tu.name, input: tu.input, result })
