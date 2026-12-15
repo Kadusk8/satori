@@ -2,6 +2,10 @@ import { describe, expect, it } from 'vitest'
 import { shouldReplaceDeferredImage, stripImagePlaceholders } from './turn-guards.js'
 
 describe('shouldReplaceDeferredImage', () => {
+  it('remove o marcador "[tem imagem]" e a promessa de foto', () => {
+    expect(stripImagePlaceholders('1. **Marvel**: Confortável. Vou te enviar a imagem 👇\n   [tem imagem]\n\n2. **Zara**')).toBe('1. **Marvel**: Confortável.\n\n2. **Zara**')
+    expect(stripImagePlaceholders('🖼️ [tem imagem — use send_product_image com id: 1] ok')).toBe('ok')
+  })
   it('primeira foto do turno sempre vale', () => {
     expect(shouldReplaceDeferredImage(false, 'zara', null)).toBe(true)
     expect(shouldReplaceDeferredImage(false, 'zara', 'bermuda')).toBe(true)

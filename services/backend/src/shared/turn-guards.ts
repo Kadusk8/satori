@@ -23,6 +23,10 @@ export function shouldReplaceDeferredImage(
 export function stripImagePlaceholders(text: string): string {
   return text
     .replace(/\[\s*(?:ver\s+)?(?:a\s+)?(?:imagem|imagens|foto|fotos)\b[^\]]*\]/gi, '')
+    // Marcador interno da busca ("[tem imagem]" / "🖼️ [tem imagem — use ...]") copiado pro texto
+    .replace(/(?:🖼️?\s*)?\[\s*tem imagem[^\]]*\]/gi, '')
+    // Promessa de foto que o sistema não cumpre ("Vou te enviar a imagem 👇")
+    .replace(/\bvou (?:te )?(?:enviar|mandar|compartilhar) (?:a |uma )?(?:imagem|foto)(?: dele| dela| desse| dessa)?[ \t]*(?:👇|:)?/gi, '')
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
