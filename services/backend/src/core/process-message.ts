@@ -37,6 +37,10 @@ import { galleryClosingText, shouldReplaceDeferredImage, stripImagePlaceholders 
 const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY ?? null
 const MAX_TOOL_LOOPS = 5
 
+// Intenção de compra / pedido de vendedor na mensagem do cliente (modo SDR escala na hora).
+const SDR_BUY_INTENT_RE =
+  /\b(quero (comprar|fechar|levar|finalizar|fazer (o |um )?pedido)|vou (comprar|levar|fechar)|pode fechar|fechado|fechou|como (eu )?(pago|compro|fa[çc]o (o )?pedido)|forma de pagamento|aceita (pix|cart[ãa]o)|chave pix|falar com (o |a )?(vendedor|vendedora|atendente|algu[ée]m|humano)|quero (um |o )?(vendedor|atendente)|desconto|fazer (o |um )?pedido)\b/i
+
 const LLM_FALLBACK_TEXT = 'Opa, já te respondo.'
 const LLM_FALLBACK_COOLDOWN_MS = 60_000
 // Timestamp do último envio do fallback de erro de LLM, por conversa — evita mandar a mesma
@@ -100,7 +104,7 @@ async function loadSalesTeamBlock(tenantId: string): Promise<string> {
 async function recordQualityFlag(
   tenantId: string,
   conversationId: string,
-  flagType: 'leaked_marker' | 'search_fallback_listall' | 'promised_image_no_tool' | 'escalation_stale' | 'redundant_spec_prose',
+  flagType: 'leaked_marker' | 'search_fallback_listall' | 'promised_image_no_tool' | 'escalation_stale' | 'redundant_spec_prose' | 'sdr_escalation_forced',
   detail?: string | null
 ): Promise<void> {
   if (isSandbox()) return
@@ -1364,6 +1368,31 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
     if (forced.escalated) wasEscalated = true
     finalText = forced.result
     await recordQualityFlag(tenantId, conversationId, 'escalation_stale', 'IA prometeu encaminhar sem chamar a ferramenta')
+  }
+
+  // Modo SDR — garantia determinística: o prompt manda chamar escalate_to_human quando o cliente
+  // demonstra intenção de compra, mas modelos menores (ex: gpt-4o-mini) ignoram e seguem
+  // vendendo sozinhos. Se estamos em SDR (há vendedor disponível) e a mensagem do cliente pede
+  // pra comprar/fechar/pagar/falar com vendedor, passa pro vendedor de verdade.
+  if (
+    isSdrMode &&
+    agent.can_escalate &&
+    !conv.autonomous_mode &&
+    !wasEscalated &&
+    !allToolCalls.some((c) => c.name === 'escalate_to_human') &&
+    SDR_BUY_INTENT_RE.test(lastCustomerMsg?.content ?? '')
+  ) {
+    const customerText = (lastCustomerMsg?.content ?? '').slice(0, 300)
+    const forcedInput = {
+      reason: 'Cliente demonstrou intenção de compra / pediu vendedor (escalada automática do modo SDR).',
+      summary: `Última mensagem do cliente: "${customerText}"${finalText ? ` | Resposta da IA: "${finalText.slice(0, 200)}"` : ''}`,
+      priority: 'high',
+    }
+    const forced = await toolEscalateToHuman(tenantId, conversationId, forcedInput)
+    allToolCalls.push({ name: 'escalate_to_human', input: forcedInput, result: forced.result })
+    if (forced.escalated) wasEscalated = true
+    finalText = forced.result
+    await recordQualityFlag(tenantId, conversationId, 'sdr_escalation_forced', customerText.slice(0, 150))
   }
 
   if (!isServiceBusiness && !wasEscalated && finalText && allToolCalls.length === 0 && agent.can_search_products && /n[ãa]o temos\b/i.test(finalText)) {
