@@ -1585,7 +1585,8 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
   // conversa está muito carregado desse produto — visto em produção mais de uma vez mesmo após
   // reforçar o prompt. Quando a mensagem do cliente é saudação pura, ignoramos o texto do LLM
   // e respondemos com uma saudação curta e variada — nunca há motivo pra mencionar produto.
-  if (isPureGreeting(lastCustomerMsg?.content) && !isFirstAiResponse && finalText && !wasEscalated) {
+  // (Agente só de qualificação não retoma produto antigo: o roteiro dele é que conduz a conversa.)
+  if (isPureGreeting(lastCustomerMsg?.content) && !isFirstAiResponse && finalText && !wasEscalated && agent.sdr_instructions?.qualify_only !== true) {
     if (focusProduct) {
       // Com produto em foco, a saudação genérica ("fala aí o que você precisa") joga fora o
       // contexto e obriga o cliente a repetir tudo — ele acabou de voltar justamente por causa
