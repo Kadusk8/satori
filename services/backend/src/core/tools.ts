@@ -47,7 +47,7 @@ interface ProductRow {
 }
 
 /** Empresa com preços por perfil (Varejo/Atacado/Revenda) ligados — o preço depende da quantidade do pedido. */
-async function getPriceTypesEnabled(tenantId: string): Promise<boolean> {
+export async function getPriceTypesEnabled(tenantId: string): Promise<boolean> {
   const res = await pool.query<{ price_types_enabled: boolean }>(`select price_types_enabled from tenants where id = $1`, [tenantId])
   return res.rows[0]?.price_types_enabled === true
 }

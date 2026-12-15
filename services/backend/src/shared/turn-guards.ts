@@ -31,3 +31,21 @@ export function stripImagePlaceholders(text: string): string {
     .replace(/\n{3,}/g, '\n\n')
     .trim()
 }
+
+const GALERIA_PERGUNTA_PADRAO = 'Você pretende levar quantas peças, mais ou menos? Assim eu te passo os valores 😊'
+
+/**
+ * Modo galeria (lojas com preço por perfil): as fotos vão sozinhas, cada uma com a sua legenda, e o
+ * texto da IA vira só a pergunta de quantidade. Quando a IA escreveu uma LISTA dos produtos em
+ * texto (itens numerados/com marcadores, negrito ou texto longo), descartamos a lista e ficamos
+ * com a última pergunta; texto curto e sem lista passa intacto.
+ */
+export function galleryClosingText(text: string): string {
+  const t = text.trim()
+  const itens = t.match(/(^|\n)\s*(\d+[.)]|[-•*])\s/g)?.length ?? 0
+  const pareceLista = itens >= 2 || /\*\*[^*]+\*\*/.test(t) || t.length > 350 || /\d\.\s+\*\*/.test(t)
+  if (!pareceLista) return t
+  const perguntas = t.match(/[^.!?\n]{8,}\?/g)
+  const ultima = perguntas?.[perguntas.length - 1]?.trim()
+  return ultima && !ultima.includes('**') ? ultima : GALERIA_PERGUNTA_PADRAO
+}

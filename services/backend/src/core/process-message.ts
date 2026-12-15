@@ -19,6 +19,7 @@ import { textToSpeech, audioToBase64 } from '../shared/elevenlabs-client.js'
 import {
   executeTool,
   resolveProductImageData,
+  getPriceTypesEnabled,
   toolSearchProducts,
   toolEscalateToHuman,
   formatBusinessHours,
@@ -31,7 +32,7 @@ import { getSandbox, humanDelay, isSandbox } from '../shared/sandbox.js'
 import { countVendorsAvailability, listActiveVendors } from './lead-routing.js'
 import { resolveAiSalesMode, type AiSalesMode } from './ai-sales-mode.js'
 import { parseQuantity, profilePricesBlock } from '../shared/price-profile.js'
-import { shouldReplaceDeferredImage, stripImagePlaceholders } from '../shared/turn-guards.js'
+import { galleryClosingText, shouldReplaceDeferredImage, stripImagePlaceholders } from '../shared/turn-guards.js'
 
 const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY ?? null
 const MAX_TOOL_LOOPS = 5
@@ -1034,6 +1035,12 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
   let deferredImage: DeferredImage | null = null
   let deferredImageProductId: string | null = null
   let deferredImageIsExplicit = false
+  // Modo galeria (lojas com preço por perfil, ex: roupa atacado/varejo): em vez de UMA foto +
+  // lista em texto, a IA manda as fotos dos produtos (até 4, cada uma com a sua legenda) e depois
+  // só a pergunta de quantidade. `galleryExtras` guarda as fotos além da primeira (deferredImage).
+  const galleryMode = !isServiceBusiness && (await getPriceTypesEnabled(tenantId))
+  const galleryExtras: Array<{ productId: string; data: DeferredImage }> = []
+  const GALLERY_MAX = 4
   let lastSearchProductsWithImages: Array<{ name: string; id: string }> = []
   // A última busca de produtos caiu no tier 4 ("lista tudo" aleatório) — não casou com nada
   // específico. Nesse caso o fallback de auto-imagem NUNCA deve disparar: mandaria a foto de
@@ -1164,7 +1171,16 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
         if (imageData) {
           // Uma foto por resposta: chamadas extras (reenvio do produto anterior, itens da busca que o
           // cliente não pediu) não substituem a escolhida — só o top da busca mais recente substitui.
-          if (shouldReplaceDeferredImage(deferredImage !== null, productId, lastSearchProductsWithImages[0]?.id ?? null)) {
+          if (galleryMode && deferredImage !== null) {
+            // Galeria: cada produto distinto vira mais uma foto (até GALLERY_MAX no total)
+            if (
+              productId !== deferredImageProductId &&
+              !galleryExtras.some((g) => g.productId === productId) &&
+              galleryExtras.length < GALLERY_MAX - 1
+            ) {
+              galleryExtras.push({ productId, data: imageData })
+            }
+          } else if (shouldReplaceDeferredImage(deferredImage !== null, productId, lastSearchProductsWithImages[0]?.id ?? null)) {
             deferredImage = imageData
             deferredImageProductId = productId
           }
@@ -1429,7 +1445,19 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
       return hits >= Math.min(2, toks.length)
     })
 
-    if (candidates.length === 1) {
+    if (galleryMode && candidates.length >= 1) {
+      // Galeria: manda a foto de todos os produtos citados (a ambiguidade só importa com foto única)
+      for (const cand of candidates.slice(0, GALLERY_MAX)) {
+        const imageData = await resolveProductImageData(tenantId, cand.id)
+        if (!imageData) continue
+        if (!deferredImage) {
+          deferredImage = imageData
+          deferredImageProductId = cand.id
+        } else {
+          galleryExtras.push({ productId: cand.id, data: imageData })
+        }
+      }
+    } else if (candidates.length === 1) {
       const imageData = await resolveProductImageData(tenantId, candidates[0].id)
       if (imageData) {
         deferredImage = imageData
@@ -1595,6 +1623,43 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
   if (moreImagesIntent && !deferredImageIsExplicit && focusProduct !== null && deferredImage) {
     deferredImage = null
     deferredImageProductId = null
+  }
+
+  // Modo galeria: fotos primeiro (cada uma com a legenda do produto), depois só a pergunta de
+  // quantidade — sem a lista de produtos em texto. O preço sai quando o cliente informar a quantidade.
+  if (galleryMode && deferredImage && galleryExtras.length > 0 && !wasEscalated) {
+    const galeria = [deferredImage, ...galleryExtras.map((g) => g.data)]
+    deferredImage = null
+    deferredImageProductId = null
+    finalText = finalText ? galleryClosingText(stripImagePlaceholders(finalText)) : galleryClosingText('1. **x**\n2. **y**')
+    try {
+      const evo = await getEvolutionClient(tenantId, ENCRYPTION_KEY)
+      for (let i = 0; i < galeria.length; i++) {
+        const img = galeria[i]
+        if (i > 0) await humanDelay(1500)
+        await evo.sendMedia(contactNumber, img.imageUrl, img.caption)
+        const saved = await pool.query<{ id: string; created_at: Date }>(
+          `insert into messages (tenant_id, conversation_id, contact_id, sender_type, content, content_type, media_url)
+           values ($1, $2, $3, 'ai', $4, 'image', $5) returning id, created_at`,
+          [tenantId, conversationId, contactId, img.caption, img.imageUrl]
+        )
+        const row = saved.rows[0]
+        if (row) {
+          await triggerEvent(conversationChannel(conversationId), 'message:new', {
+            id: row.id,
+            sender_type: 'ai',
+            content: img.caption,
+            content_type: 'image',
+            media_url: img.imageUrl,
+            created_at: row.created_at.toISOString(),
+            contact_id: contactId,
+          })
+        }
+      }
+      await humanDelay(1500)
+    } catch (err) {
+      console.error('[process-message] Erro ao enviar galeria de fotos:', err)
+    }
   }
 
   if (deferredImage && finalText) {
