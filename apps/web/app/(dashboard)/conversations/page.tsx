@@ -17,6 +17,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { getPusherClient, tenantChannel } from '@/lib/realtime/client'
 import { useOnAppResume } from '@/lib/pwa/use-app-resume'
 import { toast } from 'sonner'
+import { isStaleDeploymentError, reloadForNewVersion } from '@/lib/pwa/app-version'
 
 // ── Tipos do banco ────────────────────────────────────────────────────────────
 
@@ -109,6 +110,8 @@ export default function ConversationsPage() {
       setTenantId(tid)
       setViewer(viewerData)
     } catch (err) {
+      // App aberto desde antes do último deploy: recarrega pra pegar a versão nova.
+      if (isStaleDeploymentError(err) && reloadForNewVersion()) return
       toast.error('Erro ao carregar o kanban: ' + (err instanceof Error ? err.message : 'erro'))
     }
   }, [])

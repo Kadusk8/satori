@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import { Toaster } from "sonner";
 import { ServiceWorkerRegister } from "@/components/pwa/sw-register";
+import { VersionWatcher } from "@/components/pwa/version-watcher";
 import { iosStartupImages } from "@/lib/pwa/ios-splash";
 import { INSTALL_CAPTURE_SCRIPT } from "@/lib/pwa/install-event";
 import { iconUrl } from "@/lib/pwa/icons";
@@ -70,6 +71,7 @@ export default function RootLayout({
           mobileOffset={{ top: 'calc(env(safe-area-inset-top, 0px) + 16px)' }}
         />
         <ServiceWorkerRegister />
+        <VersionWatcher />
       </body>
     </html>
   );
