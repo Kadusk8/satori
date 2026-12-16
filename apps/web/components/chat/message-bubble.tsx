@@ -13,6 +13,14 @@ export interface ChatMessage {
   senderName?: string
 }
 
+// Mídia sem arquivo salvo (mensagens anteriores à correção do download no webhook, ou falha
+// pontual ao baixar da Evolution): diz o que era, em vez de "(sem conteúdo)".
+const MEDIA_UNAVAILABLE_LABEL: Partial<Record<ChatMessage['contentType'], string>> = {
+  image: '📷 Imagem (não disponível no painel — veja no WhatsApp)',
+  audio: '🎤 Áudio (não disponível no painel — veja no WhatsApp)',
+  document: '📄 Documento (não disponível no painel — veja no WhatsApp)',
+}
+
 function formatTime(dateStr: string) {
   return new Intl.DateTimeFormat('pt-BR', { hour: '2-digit', minute: '2-digit' }).format(
     new Date(dateStr)
@@ -112,13 +120,13 @@ export function MessageBubble({ message }: { message: ChatMessage }) {
         ) : (
           <div
             className={cn(
-              'rounded-2xl px-3 py-2 text-sm',
+              'rounded-2xl px-3 py-2 text-sm whitespace-pre-wrap break-words',
               isCustomer
                 ? 'bg-muted text-foreground rounded-bl-sm'
                 : 'bg-primary text-primary-foreground rounded-br-sm'
             )}
           >
-            {message.content ?? '(sem conteúdo)'}
+            {[MEDIA_UNAVAILABLE_LABEL[message.contentType], message.content].filter(Boolean).join('\n') || '(sem conteúdo)'}
           </div>
         )}
 
