@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef } from 'react'
 import { useRouter } from 'next/navigation'
-import { X, ExternalLink, Bot, User, Phone, Clock, Tag, Calendar, UserCog, StickyNote, UserCheck } from 'lucide-react'
+import { X, ArrowLeft, ExternalLink, Bot, User, Phone, Clock, Tag, Calendar, UserCog, StickyNote, UserCheck } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
@@ -281,7 +281,9 @@ export function ConversationDrawer({ conversation, onClose, isManager = false }:
       {/* Drawer lateral */}
       <div
         className={cn(
-          'fixed top-0 right-0 z-50 h-full w-[480px] max-w-full bg-background border-l shadow-2xl',
+          // pt-safe/pb-safe: no app instalado do iPhone a tela vai até a borda física;
+          // sem o recuo, o cabeçalho (e o botão de fechar) fica atrás do relógio.
+          'fixed top-0 right-0 z-50 h-full w-[480px] max-w-full bg-background border-l shadow-2xl pt-safe pb-safe',
           'flex flex-col transition-transform duration-200',
           isOpen ? 'translate-x-0' : 'translate-x-full'
         )}
@@ -289,8 +291,18 @@ export function ConversationDrawer({ conversation, onClose, isManager = false }:
         {conversation && (
           <>
             {/* Header */}
-            <div className="flex items-center justify-between px-4 py-3 border-b shrink-0">
+            <div className="flex items-center justify-between px-2 md:px-4 py-3 border-b shrink-0">
               <div className="flex items-center gap-2 min-w-0">
+                {/* Voltar: no celular o painel ocupa a tela inteira */}
+                <Button
+                  variant="ghost"
+                  size="icon-lg"
+                  className="md:hidden shrink-0 -ml-1"
+                  onClick={onClose}
+                  aria-label="Voltar"
+                >
+                  <ArrowLeft className="h-5 w-5" />
+                </Button>
                 <div className="flex flex-col min-w-0">
                   <span className="font-semibold text-sm truncate">{conversation.contact.name}</span>
                   <span className="text-xs text-muted-foreground">{conversation.contact.phone}</span>
@@ -318,9 +330,9 @@ export function ConversationDrawer({ conversation, onClose, isManager = false }:
                   onClick={() => router.push(`/chat/${conversation.id}`)}
                 >
                   <ExternalLink className="h-3 w-3" />
-                  Abrir chat
+                  <span className="hidden sm:inline">Abrir chat</span>
                 </Button>
-                <Button variant="ghost" size="icon-sm" onClick={onClose}>
+                <Button variant="ghost" size="icon-sm" className="hidden md:inline-flex" onClick={onClose} aria-label="Fechar">
                   <X className="h-4 w-4" />
                 </Button>
               </div>
