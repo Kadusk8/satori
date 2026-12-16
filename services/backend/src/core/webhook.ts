@@ -6,7 +6,7 @@
 import { and, desc, eq, ne } from 'drizzle-orm'
 import { db, pool, getDecryptedEvolutionKey } from '../db/index.js'
 import { contacts, conversations, messages, users } from '../db/schema.js'
-import { uploadAudio } from '../shared/cloudinary.js'
+import { uploadAudio, uploadDocument, uploadImage } from '../shared/cloudinary.js'
 import { processMessage } from './process-message.js'
 import { triggerEvent, tenantChannel, conversationChannel } from '../shared/realtime.js'
 import { isContactBlockedByTags } from '../shared/contact-block.js'
@@ -170,15 +170,70 @@ function readEnvelope(data: EvolutionMessageData): { remoteJid: string; remoteJi
   }
 }
 
-function parseMessage(data: EvolutionMessageData): { text: string | null; contentType: 'text' | 'image' | 'audio' | 'document'; mediaUrl: string | null } {
+function parseMessage(data: EvolutionMessageData): { text: string | null; contentType: MediaContentType } {
   const msg = data.Message ?? {}
-  if (msg.conversation) return { text: msg.conversation, contentType: 'text', mediaUrl: null }
-  if (msg.extendedTextMessage?.text) return { text: msg.extendedTextMessage.text, contentType: 'text', mediaUrl: null }
-  if (msg.imageMessage) return { text: msg.imageMessage.caption ?? null, contentType: 'image', mediaUrl: msg.imageMessage.url ?? null }
-  if (msg.audioMessage) return { text: null, contentType: 'audio', mediaUrl: msg.audioMessage.url ?? null }
-  if (msg.pttMessage) return { text: null, contentType: 'audio', mediaUrl: msg.pttMessage.url ?? null }
-  if (msg.documentMessage) return { text: msg.documentMessage.title ?? null, contentType: 'document', mediaUrl: msg.documentMessage.url ?? null }
-  return { text: null, contentType: 'text', mediaUrl: null }
+  if (msg.conversation) return { text: msg.conversation, contentType: 'text' }
+  if (msg.extendedTextMessage?.text) return { text: msg.extendedTextMessage.text, contentType: 'text' }
+  if (msg.imageMessage) return { text: msg.imageMessage.caption ?? null, contentType: 'image' }
+  if (msg.audioMessage) return { text: null, contentType: 'audio' }
+  if (msg.pttMessage) return { text: null, contentType: 'audio' }
+  if (msg.documentMessage) return { text: msg.documentMessage.title ?? null, contentType: 'document' }
+  return { text: null, contentType: 'text' }
+}
+
+type MediaContentType = 'text' | 'image' | 'audio' | 'document'
+
+/**
+ * Baixa a mídia de uma mensagem (áudio, imagem ou documento) pela Evolution Go e sobe pro
+ * Cloudinary. Retorna a URL do nosso upload, ou null (texto, falha, tenant sem Evolution).
+ * A URL que vem no protobuf é do remetente e criptografada (mmg.whatsapp.net/.enc) — nunca é
+ * persistida nem buscada: antes só áudio passava por aqui e toda imagem chegava no painel como
+ * "(sem conteúdo)".
+ */
+async function storeIncomingMedia(tenant: TenantRow, messageId: string, data: EvolutionMessageData, contentType: MediaContentType): Promise<string | null> {
+  if (contentType === 'text' || !tenant.evolution_api_url || !tenant.evolution_api_key) return null
+  try {
+    const evoUrl = tenant.evolution_api_url.replace(/\/$/, '')
+    // tenant.evolution_api_key vem cru da query em findTenantByWebhookSecret — na prática é
+    // sempre o texto CIFRADO (pgp_sym_encrypt), não a chave real. Sem descriptografar aqui,
+    // o header `apikey` ia com o ciphertext e o fetch quebrava. Mesma descriptografia (com
+    // fallback pro valor cru) já usada em evolution-client.ts.
+    let evoApiKey = tenant.evolution_api_key
+    try {
+      const decrypted = await getDecryptedEvolutionKey(tenant.id, ENCRYPTION_KEY)
+      if (decrypted) evoApiKey = decrypted
+    } catch {
+      // chave em texto plano ou sem criptografia — usa valor cru
+    }
+    const mediaRes = await fetch(`${evoUrl}/message/downloadmedia`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', apikey: evoApiKey },
+      body: JSON.stringify({ message: data.Message }),
+    })
+    if (!mediaRes.ok) {
+      console.error(`[webhook] Erro downloadmedia (${contentType}):`, await mediaRes.text())
+      return null
+    }
+    const mediaBody = (await mediaRes.json()) as { data?: { base64?: unknown } } | null
+    const dataUri = typeof mediaBody?.data?.base64 === 'string' ? mediaBody.data.base64 : undefined
+    // Data URI real da Evolution Go vem com parâmetro extra no mimetype (ex:
+    // "data:audio/ogg; codecs=opus;base64,XXXX") — parseia pela vírgula (delimitador entre
+    // header e payload — base64 nunca contém vírgula) em vez de regex.
+    const commaIdx = dataUri?.indexOf(',') ?? -1
+    const header = commaIdx > -1 ? dataUri!.slice('data:'.length, commaIdx) : ''
+    if (commaIdx === -1 || !/base64$/i.test(header)) {
+      console.error('[webhook] Resposta de downloadmedia sem base64 reconhecível:', Object.keys((mediaBody ?? {}) as object).join(','))
+      return null
+    }
+    const declaredMime = header.split(';')[0].trim()
+    const bytes = Buffer.from(dataUri!.slice(commaIdx + 1), 'base64')
+    if (contentType === 'audio') return await uploadAudio(tenant.id, messageId, bytes, declaredMime || 'audio/ogg')
+    if (contentType === 'image') return await uploadImage(tenant.id, messageId, bytes, declaredMime || 'image/jpeg')
+    return await uploadDocument(tenant.id, messageId, bytes, declaredMime || 'application/octet-stream')
+  } catch (err) {
+    console.error(`[webhook] Erro ao buscar mídia (${contentType}) da Evolution Go:`, err)
+    return null
+  }
 }
 
 // Bloqueio por etiqueta usando os JIDs VIVOS da mensagem que acabou de chegar
@@ -208,7 +263,7 @@ async function isMessageBlockedByLabel(tenantId: string, contactId: string, live
 // celular. No segundo caso, conta como "humano assumiu": salva a mensagem no
 // histórico, pausa a IA (status human_handling) e cancela follow-ups pendentes.
 async function handleOwnOutgoingMessage(tenant: TenantRow, envelope: NonNullable<ReturnType<typeof readEnvelope>>, phoneNumber: string, data: EvolutionMessageData): Promise<void> {
-  const { text, contentType, mediaUrl } = parseMessage(data)
+  const { text, contentType } = parseMessage(data)
 
   // Eco de um envio nosso? Casa pelo ID da mensagem OU (proteção contra corrida
   // entre o eco e a gravação do ID) por conteúdo idêntico enviado por nós há
@@ -267,6 +322,10 @@ async function handleOwnOutgoingMessage(tenant: TenantRow, envelope: NonNullable
     )).rows[0]
   }
 
+  // Mídia que a equipe mandou pelo celular (foto da peça, áudio, comprovante) — mesma rota da
+  // mídia do cliente, senão aparece "(sem conteúdo)" no painel.
+  const mediaUrl = await storeIncomingMedia(tenant, envelope.id, data, contentType)
+
   // Salva a mensagem do humano pra aparecer no painel.
   await pool.query(
     `insert into messages (tenant_id, conversation_id, contact_id, sender_type, content, content_type, media_url, whatsapp_message_id, created_at)
@@ -314,7 +373,7 @@ async function handleMessageEvent(tenant: TenantRow, data: EvolutionMessageData)
     return null
   }
 
-  const { text, contentType, mediaUrl } = parseMessage(data)
+  const { text, contentType } = parseMessage(data)
   const adReferral = extractAdReferral(data)
 
   if (!text && contentType !== 'image' && contentType !== 'audio') return null
@@ -430,54 +489,9 @@ async function handleMessageEvent(tenant: TenantRow, data: EvolutionMessageData)
     conversationStatus = created[0].status
   }
 
-  // Para áudio: busca a mídia na Evolution Go e sobe pro Cloudinary
-  // Áudio: a URL do protobuf é controlada pelo remetente — nunca persiste; só vale a URL do nosso upload.
-  let finalMediaUrl: string | null = contentType === 'audio' ? null : mediaUrl
-  if (contentType === 'audio' && tenant.evolution_api_url && tenant.evolution_api_key) {
-    try {
-      const evoUrl = tenant.evolution_api_url.replace(/\/$/, '')
-      // tenant.evolution_api_key vem cru da query em findTenantByWebhookSecret — na prática é
-      // sempre o texto CIFRADO (pgp_sym_encrypt), não a chave real. Sem descriptografar aqui,
-      // o header `apikey` ia com o ciphertext e o fetch quebrava (ou a Evolution rejeitava),
-      // então TODO áudio recebido por qualquer tenant com chave criptografada falhava ao baixar
-      // a mídia — media_url ficava sempre null e a IA nunca conseguia transcrever nada. Mesma
-      // descriptografia (com fallback pro valor cru) já usada em evolution-client.ts.
-      let evoApiKey = tenant.evolution_api_key
-      try {
-        const decrypted = await getDecryptedEvolutionKey(tenantId, ENCRYPTION_KEY)
-        if (decrypted) evoApiKey = decrypted
-      } catch {
-        // chave em texto plano ou sem criptografia — usa valor cru
-      }
-      const mediaRes = await fetch(`${evoUrl}/message/downloadmedia`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', apikey: evoApiKey },
-        body: JSON.stringify({ message: data.Message }),
-      })
-      if (mediaRes.ok) {
-        const mediaBody = (await mediaRes.json()) as any
-        const dataUri: string | undefined = mediaBody?.data?.base64
-        // Data URI real da Evolution Go vem com parâmetro extra no mimetype (ex:
-        // "data:audio/ogg; codecs=opus;base64,XXXX") — um regex que exige ";base64," logo
-        // depois do mimetype (sem outros ";param" no meio) nunca casava. Parseia pela vírgula
-        // (delimitador entre header e payload — base64 nunca contém vírgula) em vez de regex.
-        const commaIdx = dataUri?.indexOf(',') ?? -1
-        const header = commaIdx > -1 ? dataUri!.slice('data:'.length, commaIdx) : ''
-        if (commaIdx > -1 && /base64$/i.test(header)) {
-          const mimeType = header.split(';')[0].trim() || 'audio/ogg'
-          const base64 = dataUri!.slice(commaIdx + 1)
-          const bytes = Buffer.from(base64, 'base64')
-          finalMediaUrl = await uploadAudio(tenantId, envelope.id, bytes, mimeType)
-        } else {
-          console.error('[webhook] Resposta de downloadmedia sem base64 reconhecível:', Object.keys((mediaBody ?? {}) as object).join(','))
-        }
-      } else {
-        console.error('[webhook] Erro downloadmedia:', await mediaRes.text())
-      }
-    } catch (err) {
-      console.error('[webhook] Erro ao buscar mídia da Evolution Go:', err)
-    }
-  }
+  // Mídia (áudio, imagem, documento): busca na Evolution Go e sobe pro Cloudinary. A URL do
+  // protobuf é controlada pelo remetente (e criptografada, inútil no painel) — nunca persiste.
+  const finalMediaUrl = await storeIncomingMedia(tenant, envelope.id, data, contentType)
 
   // Salva mensagem do cliente
   const savedMsg = await db
