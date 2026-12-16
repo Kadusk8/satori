@@ -34,6 +34,7 @@ import { countVendorsAvailability, listActiveVendors } from './lead-routing.js'
 import { resolveAiSalesMode, type AiSalesMode } from './ai-sales-mode.js'
 import { parseQuantity, profilePricesBlock } from '../shared/price-profile.js'
 import { galleryClosingText, shouldReplaceDeferredImage, stripImagePlaceholders } from '../shared/turn-guards.js'
+import { detectGroupInfo, qualifyReplyInsteadOfEscalation, shouldSendGroupInvite } from '../shared/qualify-group.js'
 
 const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY ?? null
 const MAX_TOOL_LOOPS = 5
@@ -788,7 +789,9 @@ async function runProcessMessage(conversationId: string): Promise<{ success: boo
 
   const llmMessages: LLMMessage[] = history
     .filter((m) => m.sender_type === 'customer' || m.sender_type === 'ai' || m.sender_type === 'human')
-    .filter((m) => m.content || m.content_type === 'audio')
+    // Imagem sem legenda também entra ("[Imagem enviada]") — antes era descartada e a IA nem
+    // sabia que o cliente tinha mandado a foto pedida.
+    .filter((m) => m.content || m.content_type === 'audio' || m.content_type === 'image')
     .map((m) => ({
       role: m.sender_type === 'customer' ? ('user' as const) : ('assistant' as const),
       content:
@@ -1037,6 +1040,23 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
     agentFollowUpMaxAttempts,
     encryptionKey: ENCRYPTION_KEY,
   }
+
+  // Agente só de qualificação: situação do grupo de clientes lida do histórico (não do LLM) e,
+  // quando o dono configurou, texto fixo no lugar do encaminhamento (frete / pedido de fotos).
+  const qualifyOnly = agent.sdr_instructions?.qualify_only === true
+  const sdrText = (key: string): string | null => {
+    const v = agent.sdr_instructions?.[key]
+    return typeof v === 'string' && v.trim() ? v : null
+  }
+  const groupInfo = qualifyOnly ? detectGroupInfo(history, sdrText('in_group_message')) : null
+  const qualifyOverride = groupInfo
+    ? qualifyReplyInsteadOfEscalation({
+        lastCustomerText: lastCustomerMsg?.content,
+        info: groupInfo,
+        inGroupMessage: sdrText('in_group_message'),
+        freightMessage: sdrText('freight_message'),
+      })
+    : null
 
   const loopMessages = [...normalizedMessages]
   const allToolCalls: Array<{ name: string; input: Record<string, unknown>; result: string }> = []
@@ -1303,16 +1323,17 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
             }
           }
         }
+      } else if (tu.name === 'escalate_to_human' && qualifyOverride) {
+        // Agente só de qualificação: o dono pediu resposta fixa nesta situação (frete, ou cliente
+        // no grupo que ainda não recebeu o pedido de fotos) — não encaminha agora.
+        console.log(`[process-message] Qualificação: escalada segurada, resposta fixa no lugar (conv ${conversationId})`)
+        result = 'ok'
+        finalText = qualifyOverride
+        shouldBreak = true
       } else {
         const toolResult = await executeTool(ctx, tu.name, tu.input)
         result = toolResult.result
         escalated = toolResult.escalated
-        // Agente só de qualificação: cliente fora do grupo recebe o convite junto da mensagem de
-        // encaminhamento (a IA marca o motivo com "SEM_GRUPO"; a mensagem vem da config do agente).
-        const convite = agent.sdr_instructions?.not_in_group_message
-        if (tu.name === 'escalate_to_human' && escalated && typeof convite === 'string' && /sem_grupo/i.test(String(tu.input.reason ?? ''))) {
-          result = `${convite}\n\n${result}`
-        }
       }
 
       allToolCalls.push({ name: tu.name, input: tu.input, result })
@@ -1361,6 +1382,11 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
   // acionado. Faz a escalada de verdade e usa o texto natural de handoff no lugar da promessa.
   // Não dispara em pergunta/oferta ("posso te encaminhar?"), no modo autônomo (sem vendedor) nem
   // quando a escalada já aconteceu neste turno.
+  // Agente só de qualificação com resposta fixa pra esta situação: a promessa de encaminhar vira
+  // a resposta fixa (ex: frete), em vez de escalar.
+  if (qualifyOverride && !wasEscalated && finalText && HANDOFF_PROMISE_RE.test(finalText)) {
+    finalText = qualifyOverride
+  }
   if (
     agent.can_escalate &&
     !conv.autonomous_mode &&
@@ -1410,6 +1436,17 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
     if (forced.escalated) wasEscalated = true
     finalText = forced.result
     await recordQualityFlag(tenantId, conversationId, 'sdr_escalation_forced', customerText.slice(0, 150))
+  }
+
+  // Agente só de qualificação: cliente fora do grupo recebe o convite junto do encaminhamento
+  // (qualquer caminho de escalada). Quem já está no grupo nunca recebe — a decisão vem do
+  // histórico; o "SEM_GRUPO" da IA só vale quando o cliente ainda não respondeu sobre o grupo.
+  const groupInvite = sdrText('not_in_group_message')
+  if (wasEscalated && groupInfo && groupInvite && finalText && !finalText.includes(groupInvite)) {
+    const escalation = [...allToolCalls].reverse().find((c) => c.name === 'escalate_to_human')
+    if (shouldSendGroupInvite(groupInfo, String(escalation?.input.reason ?? ''))) {
+      finalText = `${groupInvite}\n\n${finalText}`
+    }
   }
 
   if (!isServiceBusiness && !wasEscalated && finalText && allToolCalls.length === 0 && agent.can_search_products && /n[ãa]o temos\b/i.test(finalText)) {
