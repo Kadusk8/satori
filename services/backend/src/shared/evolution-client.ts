@@ -199,6 +199,9 @@ export async function getEvolutionClient(tenantId: string, encryptionKey?: strin
     async checkConnection(): Promise<{ state: string; connected: boolean }> {
       try {
         const res = await fetch(`${url}/instance/status`, { headers: headers() })
+        // 401/403: a Evolution não reconhece o token — em geral a instância foi recriada
+        // e a chave salva no Satori ficou velha (pane de 19/11 a 04/12/2026).
+        if (res.status === 401 || res.status === 403) return { state: 'unauthorized', connected: false }
         if (!res.ok) return { state: 'not_found', connected: false }
         const body = (await res.json()) as any
         const d = body?.data ?? {}

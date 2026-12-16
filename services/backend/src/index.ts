@@ -10,6 +10,7 @@ import { runProcessFollowUps } from './cron/process-follow-ups.js'
 import { runResetMonthlyMessageCounts } from './cron/reset-monthly-counts.js'
 import { runMonitorAiQuality } from './cron/monitor-ai-quality.js'
 import { runCheckConnections } from './cron/check-connections.js'
+import { runDailyHealthReport } from './cron/daily-health-report.js'
 
 // Sem BACKEND_TOKEN as rotas internas ficariam abertas: aborta em vez de subir inseguro.
 if (!process.env.BACKEND_TOKEN) {
@@ -73,6 +74,16 @@ cron.schedule('0 0 1 * *', () => {
 cron.schedule('*/2 * * * *', () => {
   runCheckConnections().catch((err) => app.log.error({ err }, '[cron] check-connections falhou'))
 })
+
+// Relatório diário de saúde do WhatsApp (chave recusada, desconectado, sem mensagens há 24h):
+// 8h de Brasília, repete todo dia enquanto houver problema.
+cron.schedule(
+  '0 8 * * *',
+  () => {
+    runDailyHealthReport().catch((err) => app.log.error({ err }, '[cron] daily-health-report falhou'))
+  },
+  { timezone: 'America/Sao_Paulo' },
+)
 
 // Monitor de qualidade da IA: 1x/dia às 9:00 AM (WORKSTREAM B)
 cron.schedule('0 9 * * *', () => {

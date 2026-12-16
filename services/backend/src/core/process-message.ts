@@ -19,6 +19,7 @@ import { textToSpeech, audioToBase64 } from '../shared/elevenlabs-client.js'
 import {
   executeTool,
   resolveProductImageData,
+  getPriceTypesEnabled,
   toolSearchProducts,
   toolEscalateToHuman,
   formatBusinessHours,
@@ -26,15 +27,21 @@ import {
   type ToolContext,
 } from './tools.js'
 import { isContactBlockedByTags } from '../shared/contact-block.js'
+import { isBlockedByTestMode } from '../shared/test-mode.js'
 import { triggerEvent, conversationChannel } from '../shared/realtime.js'
 import { getSandbox, humanDelay, isSandbox } from '../shared/sandbox.js'
 import { countVendorsAvailability, listActiveVendors } from './lead-routing.js'
 import { resolveAiSalesMode, type AiSalesMode } from './ai-sales-mode.js'
 import { parseQuantity, profilePricesBlock } from '../shared/price-profile.js'
-import { shouldReplaceDeferredImage, stripImagePlaceholders } from '../shared/turn-guards.js'
+import { galleryClosingText, shouldReplaceDeferredImage, stripImagePlaceholders } from '../shared/turn-guards.js'
+import { detectGroupInfo, qualifyReplyInsteadOfEscalation, shouldSendGroupInvite } from '../shared/qualify-group.js'
 
 const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY ?? null
 const MAX_TOOL_LOOPS = 5
+
+// Intenção de compra / pedido de vendedor na mensagem do cliente (modo SDR escala na hora).
+const SDR_BUY_INTENT_RE =
+  /\b(quero (comprar|fechar|levar|finalizar|fazer (o |um )?pedido)|vou (comprar|levar|fechar)|pode fechar|fechado|fechou|como (eu )?(pago|compro|fa[çc]o (o )?pedido)|forma de pagamento|aceita (pix|cart[ãa]o)|chave pix|falar com (o |a )?(vendedor|vendedora|atendente|algu[ée]m|humano)|quero (um |o )?(vendedor|atendente)|desconto|fazer (o |um )?pedido)\b/i
 
 const LLM_FALLBACK_TEXT = 'Opa, já te respondo.'
 const LLM_FALLBACK_COOLDOWN_MS = 60_000
@@ -99,7 +106,7 @@ async function loadSalesTeamBlock(tenantId: string): Promise<string> {
 async function recordQualityFlag(
   tenantId: string,
   conversationId: string,
-  flagType: 'leaked_marker' | 'search_fallback_listall' | 'promised_image_no_tool' | 'escalation_stale' | 'redundant_spec_prose',
+  flagType: 'leaked_marker' | 'search_fallback_listall' | 'promised_image_no_tool' | 'escalation_stale' | 'redundant_spec_prose' | 'sdr_escalation_forced',
   detail?: string | null
 ): Promise<void> {
   if (isSandbox()) return
@@ -230,6 +237,7 @@ interface AgentRow {
   voice_id: string | null
   audio_response_enabled: boolean | null
   llm_provider: LLMProvider
+  sdr_instructions: Record<string, unknown> | null
 }
 
 interface MessageRow {
@@ -576,11 +584,16 @@ async function runProcessMessage(conversationId: string): Promise<{ success: boo
     return { success: true, skipped: 'Contato bloqueado por etiqueta configurada' }
   }
 
+  // Modo de teste (AI_TEST_ONLY): só os números liberados recebem resposta da IA.
+  if (isBlockedByTestMode(conv.tenant_id, conv.whatsapp_number)) {
+    return { success: true, skipped: 'Modo de teste: número fora da lista liberada' }
+  }
+
   const agentsRes = await pool.query<AgentRow>(
     `select id, model, system_prompt, max_tokens, temperature, is_default, is_active,
             out_of_hours_message, greeting_message, can_search_products, can_book_appointments, can_send_images,
             can_escalate, follow_up_enabled, follow_up_delay_hours, follow_up_max_attempts,
-            voice_id, audio_response_enabled, llm_provider
+            voice_id, audio_response_enabled, llm_provider, sdr_instructions
      from ai_agents where tenant_id = $1`,
     [conv.tenant_id]
   )
@@ -776,7 +789,9 @@ async function runProcessMessage(conversationId: string): Promise<{ success: boo
 
   const llmMessages: LLMMessage[] = history
     .filter((m) => m.sender_type === 'customer' || m.sender_type === 'ai' || m.sender_type === 'human')
-    .filter((m) => m.content || m.content_type === 'audio')
+    // Imagem sem legenda também entra ("[Imagem enviada]") — antes era descartada e a IA nem
+    // sabia que o cliente tinha mandado a foto pedida.
+    .filter((m) => m.content || m.content_type === 'audio' || m.content_type === 'image')
     .map((m) => ({
       role: m.sender_type === 'customer' ? ('user' as const) : ('assistant' as const),
       content:
@@ -1026,6 +1041,23 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
     encryptionKey: ENCRYPTION_KEY,
   }
 
+  // Agente só de qualificação: situação do grupo de clientes lida do histórico (não do LLM) e,
+  // quando o dono configurou, texto fixo no lugar do encaminhamento (frete / pedido de fotos).
+  const qualifyOnly = agent.sdr_instructions?.qualify_only === true
+  const sdrText = (key: string): string | null => {
+    const v = agent.sdr_instructions?.[key]
+    return typeof v === 'string' && v.trim() ? v : null
+  }
+  const groupInfo = qualifyOnly ? detectGroupInfo(history, sdrText('in_group_message')) : null
+  const qualifyOverride = groupInfo
+    ? qualifyReplyInsteadOfEscalation({
+        lastCustomerText: lastCustomerMsg?.content,
+        info: groupInfo,
+        inGroupMessage: sdrText('in_group_message'),
+        freightMessage: sdrText('freight_message'),
+      })
+    : null
+
   const loopMessages = [...normalizedMessages]
   const allToolCalls: Array<{ name: string; input: Record<string, unknown>; result: string }> = []
   let finalText = ''
@@ -1034,6 +1066,12 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
   let deferredImage: DeferredImage | null = null
   let deferredImageProductId: string | null = null
   let deferredImageIsExplicit = false
+  // Modo galeria (lojas com preço por perfil, ex: roupa atacado/varejo): em vez de UMA foto +
+  // lista em texto, a IA manda as fotos dos produtos (até 4, cada uma com a sua legenda) e depois
+  // só a pergunta de quantidade. `galleryExtras` guarda as fotos além da primeira (deferredImage).
+  const galleryMode = !isServiceBusiness && (await getPriceTypesEnabled(tenantId))
+  const galleryExtras: Array<{ productId: string; data: DeferredImage }> = []
+  const GALLERY_MAX = 4
   let lastSearchProductsWithImages: Array<{ name: string; id: string }> = []
   // A última busca de produtos caiu no tier 4 ("lista tudo" aleatório) — não casou com nada
   // específico. Nesse caso o fallback de auto-imagem NUNCA deve disparar: mandaria a foto de
@@ -1164,7 +1202,16 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
         if (imageData) {
           // Uma foto por resposta: chamadas extras (reenvio do produto anterior, itens da busca que o
           // cliente não pediu) não substituem a escolhida — só o top da busca mais recente substitui.
-          if (shouldReplaceDeferredImage(deferredImage !== null, productId, lastSearchProductsWithImages[0]?.id ?? null)) {
+          if (galleryMode && deferredImage !== null) {
+            // Galeria: cada produto distinto vira mais uma foto (até GALLERY_MAX no total)
+            if (
+              productId !== deferredImageProductId &&
+              !galleryExtras.some((g) => g.productId === productId) &&
+              galleryExtras.length < GALLERY_MAX - 1
+            ) {
+              galleryExtras.push({ productId, data: imageData })
+            }
+          } else if (shouldReplaceDeferredImage(deferredImage !== null, productId, lastSearchProductsWithImages[0]?.id ?? null)) {
             deferredImage = imageData
             deferredImageProductId = productId
           }
@@ -1276,6 +1323,13 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
             }
           }
         }
+      } else if (tu.name === 'escalate_to_human' && qualifyOverride) {
+        // Agente só de qualificação: o dono pediu resposta fixa nesta situação (frete, ou cliente
+        // no grupo que ainda não recebeu o pedido de fotos) — não encaminha agora.
+        console.log(`[process-message] Qualificação: escalada segurada, resposta fixa no lugar (conv ${conversationId})`)
+        result = 'ok'
+        finalText = qualifyOverride
+        shouldBreak = true
       } else {
         const toolResult = await executeTool(ctx, tu.name, tu.input)
         result = toolResult.result
@@ -1328,6 +1382,11 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
   // acionado. Faz a escalada de verdade e usa o texto natural de handoff no lugar da promessa.
   // Não dispara em pergunta/oferta ("posso te encaminhar?"), no modo autônomo (sem vendedor) nem
   // quando a escalada já aconteceu neste turno.
+  // Agente só de qualificação com resposta fixa pra esta situação: a promessa de encaminhar vira
+  // a resposta fixa (ex: frete), em vez de escalar.
+  if (qualifyOverride && !wasEscalated && finalText && HANDOFF_PROMISE_RE.test(finalText)) {
+    finalText = qualifyOverride
+  }
   if (
     agent.can_escalate &&
     !conv.autonomous_mode &&
@@ -1348,6 +1407,46 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
     if (forced.escalated) wasEscalated = true
     finalText = forced.result
     await recordQualityFlag(tenantId, conversationId, 'escalation_stale', 'IA prometeu encaminhar sem chamar a ferramenta')
+  }
+
+  // Modo SDR — garantia determinística: o prompt manda chamar escalate_to_human quando o cliente
+  // demonstra intenção de compra, mas modelos menores (ex: gpt-4o-mini) ignoram e seguem
+  // vendendo sozinhos. Se estamos em SDR (há vendedor disponível) e a mensagem do cliente pede
+  // pra comprar/fechar/pagar/falar com vendedor, passa pro vendedor de verdade.
+  // Agente configurado só pra qualificar (sdr_instructions.qualify_only): o roteiro do próprio
+  // agente decide quando passar pro vendedor, então a regra automática de intenção de compra
+  // (que escalaria antes de qualificar) fica desligada.
+  if (
+    isSdrMode &&
+    agent.sdr_instructions?.qualify_only !== true &&
+    agent.can_escalate &&
+    !conv.autonomous_mode &&
+    !wasEscalated &&
+    !allToolCalls.some((c) => c.name === 'escalate_to_human') &&
+    SDR_BUY_INTENT_RE.test(lastCustomerMsg?.content ?? '')
+  ) {
+    const customerText = (lastCustomerMsg?.content ?? '').slice(0, 300)
+    const forcedInput = {
+      reason: 'Cliente demonstrou intenção de compra / pediu vendedor (escalada automática do modo SDR).',
+      summary: `Última mensagem do cliente: "${customerText}"${finalText ? ` | Resposta da IA: "${finalText.slice(0, 200)}"` : ''}`,
+      priority: 'high',
+    }
+    const forced = await toolEscalateToHuman(tenantId, conversationId, forcedInput)
+    allToolCalls.push({ name: 'escalate_to_human', input: forcedInput, result: forced.result })
+    if (forced.escalated) wasEscalated = true
+    finalText = forced.result
+    await recordQualityFlag(tenantId, conversationId, 'sdr_escalation_forced', customerText.slice(0, 150))
+  }
+
+  // Agente só de qualificação: cliente fora do grupo recebe o convite junto do encaminhamento
+  // (qualquer caminho de escalada). Quem já está no grupo nunca recebe — a decisão vem do
+  // histórico; o "SEM_GRUPO" da IA só vale quando o cliente ainda não respondeu sobre o grupo.
+  const groupInvite = sdrText('not_in_group_message')
+  if (wasEscalated && groupInfo && groupInvite && finalText && !finalText.includes(groupInvite)) {
+    const escalation = [...allToolCalls].reverse().find((c) => c.name === 'escalate_to_human')
+    if (shouldSendGroupInvite(groupInfo, String(escalation?.input.reason ?? ''))) {
+      finalText = `${groupInvite}\n\n${finalText}`
+    }
   }
 
   if (!isServiceBusiness && !wasEscalated && finalText && allToolCalls.length === 0 && agent.can_search_products && /n[ãa]o temos\b/i.test(finalText)) {
@@ -1429,7 +1528,19 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
       return hits >= Math.min(2, toks.length)
     })
 
-    if (candidates.length === 1) {
+    if (galleryMode && candidates.length >= 1) {
+      // Galeria: manda a foto de todos os produtos citados (a ambiguidade só importa com foto única)
+      for (const cand of candidates.slice(0, GALLERY_MAX)) {
+        const imageData = await resolveProductImageData(tenantId, cand.id)
+        if (!imageData) continue
+        if (!deferredImage) {
+          deferredImage = imageData
+          deferredImageProductId = cand.id
+        } else {
+          galleryExtras.push({ productId: cand.id, data: imageData })
+        }
+      }
+    } else if (candidates.length === 1) {
       const imageData = await resolveProductImageData(tenantId, candidates[0].id)
       if (imageData) {
         deferredImage = imageData
@@ -1511,7 +1622,8 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
   // conversa está muito carregado desse produto — visto em produção mais de uma vez mesmo após
   // reforçar o prompt. Quando a mensagem do cliente é saudação pura, ignoramos o texto do LLM
   // e respondemos com uma saudação curta e variada — nunca há motivo pra mencionar produto.
-  if (isPureGreeting(lastCustomerMsg?.content) && !isFirstAiResponse && finalText && !wasEscalated) {
+  // (Agente só de qualificação não retoma produto antigo: o roteiro dele é que conduz a conversa.)
+  if (isPureGreeting(lastCustomerMsg?.content) && !isFirstAiResponse && finalText && !wasEscalated && agent.sdr_instructions?.qualify_only !== true) {
     if (focusProduct) {
       // Com produto em foco, a saudação genérica ("fala aí o que você precisa") joga fora o
       // contexto e obriga o cliente a repetir tudo — ele acabou de voltar justamente por causa
@@ -1595,6 +1707,43 @@ ${ownerRules}${isFirstAiResponse && agent.greeting_message ? `\n## Primeira mens
   if (moreImagesIntent && !deferredImageIsExplicit && focusProduct !== null && deferredImage) {
     deferredImage = null
     deferredImageProductId = null
+  }
+
+  // Modo galeria: fotos primeiro (cada uma com a legenda do produto), depois só a pergunta de
+  // quantidade — sem a lista de produtos em texto. O preço sai quando o cliente informar a quantidade.
+  if (galleryMode && deferredImage && galleryExtras.length > 0 && !wasEscalated) {
+    const galeria = [deferredImage, ...galleryExtras.map((g) => g.data)]
+    deferredImage = null
+    deferredImageProductId = null
+    finalText = finalText ? galleryClosingText(stripImagePlaceholders(finalText)) : galleryClosingText('1. **x**\n2. **y**')
+    try {
+      const evo = await getEvolutionClient(tenantId, ENCRYPTION_KEY)
+      for (let i = 0; i < galeria.length; i++) {
+        const img = galeria[i]
+        if (i > 0) await humanDelay(1500)
+        await evo.sendMedia(contactNumber, img.imageUrl, img.caption)
+        const saved = await pool.query<{ id: string; created_at: Date }>(
+          `insert into messages (tenant_id, conversation_id, contact_id, sender_type, content, content_type, media_url)
+           values ($1, $2, $3, 'ai', $4, 'image', $5) returning id, created_at`,
+          [tenantId, conversationId, contactId, img.caption, img.imageUrl]
+        )
+        const row = saved.rows[0]
+        if (row) {
+          await triggerEvent(conversationChannel(conversationId), 'message:new', {
+            id: row.id,
+            sender_type: 'ai',
+            content: img.caption,
+            content_type: 'image',
+            media_url: img.imageUrl,
+            created_at: row.created_at.toISOString(),
+            contact_id: contactId,
+          })
+        }
+      }
+      await humanDelay(1500)
+    } catch (err) {
+      console.error('[process-message] Erro ao enviar galeria de fotos:', err)
+    }
   }
 
   if (deferredImage && finalText) {

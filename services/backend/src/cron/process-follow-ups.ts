@@ -9,6 +9,7 @@ import { callLLM, type LLMProvider } from '../shared/llm-client.js'
 import { recordLLMUsage } from '../shared/llm-usage.js'
 import { sendWhatsAppMessage } from '../core/send-whatsapp.js'
 import { isContactBlockedByTags } from '../shared/contact-block.js'
+import { isBlockedByTestMode } from '../shared/test-mode.js'
 import { isWithinBusinessHours, isConversationClosing, type BusinessHours } from '../core/process-message.js'
 
 const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY ?? null
@@ -137,6 +138,9 @@ async function processFollowUp(row: FollowUpRow): Promise<void> {
     await pool.query(`update follow_ups set status = 'cancelled' where conversation_id = $1 and status = 'pending'`, [row.conversation_id])
     return
   }
+
+  // Modo de teste (AI_TEST_ONLY): sem follow-up pra quem não está na lista liberada.
+  if (isBlockedByTestMode(row.tenant_id, row.contact_number)) return
 
   // Trava configurável por tenant: contato com qualquer uma das etiquetas
   // cadastradas em tenants.blocked_labels (CRM ou nativas do WhatsApp) —
