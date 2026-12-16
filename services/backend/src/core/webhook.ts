@@ -84,10 +84,10 @@ interface EvolutionMessageData {
   Message?: {
     conversation?: string
     extendedTextMessage?: { text: string; contextInfo?: ContextInfo }
-    imageMessage?: { caption?: string; url?: string; contextInfo?: ContextInfo }
-    audioMessage?: { url?: string }
-    pttMessage?: { url?: string }
-    documentMessage?: { title?: string; url?: string }
+    imageMessage?: { caption?: string; url?: string; fileLength?: number | string; contextInfo?: ContextInfo }
+    audioMessage?: { url?: string; fileLength?: number | string }
+    pttMessage?: { url?: string; fileLength?: number | string }
+    documentMessage?: { title?: string; url?: string; fileLength?: number | string }
   }
 }
 
@@ -190,8 +190,25 @@ type MediaContentType = 'text' | 'image' | 'audio' | 'document'
  * persistida nem buscada: antes só áudio passava por aqui e toda imagem chegava no painel como
  * "(sem conteúdo)".
  */
+// Teto de mídia baixada pro painel: o arquivo inteiro passa pela memória (base64 no JSON da
+// Evolution + Buffer), e o WhatsApp aceita documento de até 100MB. Acima disso não baixa — a
+// mensagem fica registrada e o painel mostra "não disponível — veja no WhatsApp".
+const MAX_MEDIA_BYTES = 20 * 1024 * 1024
+
+function declaredMediaSize(data: EvolutionMessageData): number | null {
+  const m = data.Message ?? {}
+  const raw = m.imageMessage?.fileLength ?? m.audioMessage?.fileLength ?? m.pttMessage?.fileLength ?? m.documentMessage?.fileLength
+  const n = typeof raw === 'string' ? Number(raw) : raw
+  return typeof n === 'number' && Number.isFinite(n) ? n : null
+}
+
 async function storeIncomingMedia(tenant: TenantRow, messageId: string, data: EvolutionMessageData, contentType: MediaContentType): Promise<string | null> {
   if (contentType === 'text' || !tenant.evolution_api_url || !tenant.evolution_api_key) return null
+  const declaredSize = declaredMediaSize(data)
+  if (declaredSize !== null && declaredSize > MAX_MEDIA_BYTES) {
+    console.warn(`[webhook] Mídia (${contentType}) de ${declaredSize} bytes acima do teto — não baixada (msg ${messageId})`)
+    return null
+  }
   try {
     const evoUrl = tenant.evolution_api_url.replace(/\/$/, '')
     // tenant.evolution_api_key vem cru da query em findTenantByWebhookSecret — na prática é
@@ -211,7 +228,14 @@ async function storeIncomingMedia(tenant: TenantRow, messageId: string, data: Ev
       body: JSON.stringify({ message: data.Message }),
     })
     if (!mediaRes.ok) {
-      console.error(`[webhook] Erro downloadmedia (${contentType}):`, await mediaRes.text())
+      console.error(`[webhook] Erro downloadmedia (${contentType}):`, (await mediaRes.text()).slice(0, 500))
+      return null
+    }
+    // Sem fileLength confiável no payload: confere o tamanho da resposta (base64 ≈ 4/3 do binário).
+    const responseLength = Number(mediaRes.headers.get('content-length') ?? NaN)
+    if (Number.isFinite(responseLength) && responseLength > MAX_MEDIA_BYTES * 1.4) {
+      console.warn(`[webhook] Resposta de downloadmedia (${contentType}) com ${responseLength} bytes acima do teto — ignorada (msg ${messageId})`)
+      await mediaRes.body?.cancel()
       return null
     }
     const mediaBody = (await mediaRes.json()) as { data?: { base64?: unknown } } | null
@@ -227,6 +251,10 @@ async function storeIncomingMedia(tenant: TenantRow, messageId: string, data: Ev
     }
     const declaredMime = header.split(';')[0].trim()
     const bytes = Buffer.from(dataUri!.slice(commaIdx + 1), 'base64')
+    if (bytes.length > MAX_MEDIA_BYTES) {
+      console.warn(`[webhook] Mídia (${contentType}) de ${bytes.length} bytes acima do teto — não enviada ao Cloudinary (msg ${messageId})`)
+      return null
+    }
     if (contentType === 'audio') return await uploadAudio(tenant.id, messageId, bytes, declaredMime || 'audio/ogg')
     if (contentType === 'image') return await uploadImage(tenant.id, messageId, bytes, declaredMime || 'image/jpeg')
     return await uploadDocument(tenant.id, messageId, bytes, declaredMime || 'application/octet-stream')
