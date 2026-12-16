@@ -2,7 +2,7 @@
 
 import { useEffect } from 'react'
 import { toast } from 'sonner'
-import { CLIENT_BUILD_ID, fetchServerBuildId, isStaleDeploymentError, reloadForNewVersion } from '@/lib/pwa/app-version'
+import { CLIENT_BUILD_ID, alreadyReloadedFor, fetchServerBuildId, isStaleDeploymentError, reloadForNewVersion } from '@/lib/pwa/app-version'
 
 const CHECK_INTERVAL_MS = 5 * 60 * 1000
 const MIN_GAP_MS = 30_000
@@ -27,15 +27,21 @@ export function VersionWatcher() {
     let lastCheck = 0
     let notified = false
     let pendingReload = false
+    let targetBuild: string | undefined
 
     const check = async (reason: 'return' | 'interval') => {
       if (Date.now() - lastCheck < MIN_GAP_MS) return
       lastCheck = Date.now()
       const serverBuild = await fetchServerBuildId()
       if (!serverBuild || serverBuild === CLIENT_BUILD_ID) return
+      if (alreadyReloadedFor(serverBuild)) {
+        console.warn(`[version] servidor em ${serverBuild}, app em ${CLIENT_BUILD_ID} mesmo após recarregar — ignorando`)
+        return
+      }
+      targetBuild = serverBuild
 
       if (reason === 'return' && !isUserTyping()) {
-        reloadForNewVersion()
+        reloadForNewVersion(serverBuild)
         return
       }
       pendingReload = true
@@ -43,7 +49,7 @@ export function VersionWatcher() {
         notified = true
         toast('Nova versão do Satori disponível', {
           duration: Infinity,
-          action: { label: 'Atualizar', onClick: () => reloadForNewVersion() },
+          action: { label: 'Atualizar', onClick: () => reloadForNewVersion(targetBuild) },
         })
       }
     }
@@ -51,7 +57,7 @@ export function VersionWatcher() {
     const onVisibility = () => {
       if (document.visibilityState !== 'visible') return
       if (pendingReload && !isUserTyping()) {
-        reloadForNewVersion()
+        reloadForNewVersion(targetBuild)
         return
       }
       void check('return')
