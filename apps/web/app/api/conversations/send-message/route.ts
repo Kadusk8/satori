@@ -88,7 +88,7 @@ export async function POST(request: NextRequest) {
         content: sendLocation
           ? `📍 ${locationAddress || 'Localização enviada'}`
           : isMedia
-          ? (fileName ?? null)
+          ? (fileName || null)
           : text!.trim(),
         contentType: sendLocation ? 'location' : isMedia ? contentType! : 'text',
         mediaUrl: isMedia ? mediaUrl : null,
