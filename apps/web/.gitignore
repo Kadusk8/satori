@@ -45,3 +45,6 @@ next-env.d.ts
 /playwright-report/
 /blob-report/
 /playwright/.cache/
+
+# identificador da build (gerado pelo next.config no build)
+/.build-id

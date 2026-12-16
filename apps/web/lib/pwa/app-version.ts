@@ -32,16 +32,31 @@ export async function fetchServerBuildId(): Promise<string | null> {
 
 const RELOAD_GUARD_KEY = 'satori:version-reload-at'
 const RELOAD_GUARD_MS = 30_000
+const RELOADED_FOR_KEY = 'satori:version-reloaded-for'
+
+/**
+ * Já recarregamos por causa desta build do servidor e o JS continua diferente? Então recarregar
+ * de novo não resolve (ex: ID inconsistente entre navegador e servidor) — não insiste até o
+ * servidor mudar de build outra vez.
+ */
+export function alreadyReloadedFor(serverBuildId: string): boolean {
+  try {
+    return sessionStorage.getItem(RELOADED_FOR_KEY) === serverBuildId
+  } catch {
+    return false
+  }
+}
 
 /**
  * Recarrega a página pra pegar a versão nova. No máximo uma vez a cada 30s, pra nunca entrar em
  * loop se o servidor estiver no meio de um deploy (ou se o erro tiver outra causa).
  */
-export function reloadForNewVersion(): boolean {
+export function reloadForNewVersion(serverBuildId?: string): boolean {
   try {
     const last = Number(sessionStorage.getItem(RELOAD_GUARD_KEY) ?? 0)
     if (Date.now() - last < RELOAD_GUARD_MS) return false
     sessionStorage.setItem(RELOAD_GUARD_KEY, String(Date.now()))
+    if (serverBuildId) sessionStorage.setItem(RELOADED_FOR_KEY, serverBuildId)
   } catch {
     // sessionStorage indisponível (modo privado antigo): recarrega mesmo assim
   }
